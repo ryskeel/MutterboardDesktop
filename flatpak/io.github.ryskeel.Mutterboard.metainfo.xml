@@ -22,6 +22,19 @@
   </developer>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="1.7.0" date="2026-12-06">
+      <description>
+        <p>Works on more Linux desktops out of the box. Set your shortcut right
+        in the app on Cinnamon, MATE, Xfce and GNOME on Xorg, as well as KDE
+        and GNOME on Wayland; on a desktop that doesn't allow it, settings
+        shows the one command to add in your keyboard settings.</p>
+        <p>Pasting works in every app on GNOME Wayland (it asks permission
+        once), and recording works on systems still running PulseAudio.</p>
+        <p>The shortcut box switches the shortcut off while you set a new one,
+        and won't save modifier keys alone. Updates go to wherever Mutterboard
+        is installed, including system-wide installs.</p>
+      </description>
+    </release>
     <release version="1.6.0" date="2026-12-06">
       <description>
         <p>Cloud mode is back, matching the Android app: add your Groq API key

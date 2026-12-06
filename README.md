@@ -24,8 +24,11 @@ releases and installs them in one click.
 
 **Requirements:** a 64-bit (x86_64) Linux machine with Flatpak and the Flathub
 remote (standard on most distros — the needed runtime installs automatically).
-Built and tested on Bazzite with KDE Plasma; the global shortcut and tray icon
-are KDE-native, so KDE is the smoothest experience today.
+Works on KDE Plasma, GNOME, Cinnamon, MATE and Xfce, on PipeWire or
+PulseAudio. Set the shortcut right in the app; on the rare desktop that doesn't
+allow that, Settings shows the one command to bind in your keyboard settings.
+GNOME asks once for permission to paste for you. Without a tray (stock GNOME),
+reopen settings from your app menu.
 
 ## Cloud or offline
 

@@ -12,7 +12,11 @@ object Autostart {
     private val entry: File = run {
         val xdg = System.getenv("XDG_CONFIG_HOME")
         val base = if (!xdg.isNullOrBlank()) File(xdg) else File(System.getProperty("user.home"), ".config")
-        File(File(base, "autostart"), "mutterboard.desktop")
+        // A local build gets its own entry: both write the host's
+        // ~/.config/autostart, and a test run must never rewrite or delete the
+        // installed Flatpak's.
+        val name = if (System.getenv("FLATPAK_ID").isNullOrBlank()) "mutterboard-dev.desktop" else "mutterboard.desktop"
+        File(File(base, "autostart"), name)
     }
 
     /** Creates or removes the autostart entry to match the setting. */
@@ -44,10 +48,18 @@ object Autostart {
      * nothing to the host session, so the entry must go through `flatpak run`;
      * the sandbox needs --filesystem=xdg-config/autostart for the write.
      */
-    private fun execLine(): String {
+    private fun execLine(): String = launchCommand("--hidden")
+
+    /**
+     * What a desktop keyboard shortcut should run to start/stop dictation, for
+     * desktops where the app can't register one itself.
+     */
+    fun toggleCommand(): String = launchCommand("--toggle")
+
+    private fun launchCommand(arg: String): String {
         val flatpakId = System.getenv("FLATPAK_ID")
-        if (!flatpakId.isNullOrBlank()) return "flatpak run $flatpakId --hidden"
-        return "${executable()} --hidden"
+        if (!flatpakId.isNullOrBlank()) return "flatpak run $flatpakId $arg"
+        return "${executable()} $arg"
     }
 
     /** Icon reference: the exported theme icon under Flatpak, a file path otherwise. */

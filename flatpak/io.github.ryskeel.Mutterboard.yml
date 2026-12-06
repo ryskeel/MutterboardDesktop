@@ -12,6 +12,8 @@ finish-args:
   - --share=network
   # Mic capture (pw-record) and the recording cues (pw-play) talk to PipeWire.
   - --filesystem=xdg-run/pipewire-0
+  # Hosts still on PulseAudio (Ubuntu 22.04, Mint 21) record with parecord.
+  - --socket=pulseaudio
   # Vulkan for the local llama.cpp server.
   - --device=dri
   # Tray icon via StatusNotifierItem.

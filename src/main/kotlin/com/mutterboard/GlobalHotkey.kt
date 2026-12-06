@@ -28,7 +28,13 @@ import java.util.concurrent.atomic.AtomicReference
  * returns immediately with a request path, and the real result arrives later as
  * a Response signal on that path (BindShortcuts blocks on the user's dialog).
  */
-class GlobalHotkey(private val onActivated: () -> Unit) {
+class GlobalHotkey(
+    private val onActivated: () -> Unit,
+    /** No way to register from inside the app here; the user binds --toggle themselves. */
+    private val onUnavailable: () -> Unit = {},
+) {
+    private val x11 = X11Hotkey(onActivated)
+    @Volatile private var activatedHandlerAdded = false
 
     @DBusInterfaceName("org.freedesktop.portal.GlobalShortcuts")
     interface Portal : DBusInterface {
@@ -85,6 +91,10 @@ class GlobalHotkey(private val onActivated: () -> Unit) {
      */
     fun register(combo: String, onStatus: (String) -> Unit) {
         val status: (String) -> Unit = { println("[hotkey] $it"); onStatus(it) }
+        if (isX11Session) {
+            x11.register(combo, status)
+            return
+        }
         Thread {
             try {
                 val c = conn ?: DBusConnectionBuilder.forSessionBus().build().also { conn = it }
@@ -95,10 +105,14 @@ class GlobalHotkey(private val onActivated: () -> Unit) {
                 )
 
                 // Each key press emits Activated; toggle on press (ignore release).
-                c.addSigHandler(Portal.Activated::class.java, DBusSigHandler { sig ->
-                    println("[hotkey] Activated: ${sig.shortcutId}")
-                    if (sig.shortcutId == SHORTCUT_ID) onActivated()
-                })
+                // Added once: a re-register on GNOME reuses the connection.
+                if (!activatedHandlerAdded) {
+                    c.addSigHandler(Portal.Activated::class.java, DBusSigHandler { sig ->
+                        println("[hotkey] Activated: ${sig.shortcutId}")
+                        if (sig.shortcutId == SHORTCUT_ID) onActivated()
+                    })
+                    activatedHandlerAdded = true
+                }
 
                 val sessionToken = "mb_sess_${tokens.incrementAndGet()}"
                 val createToken = "mb_${tokens.incrementAndGet()}"
@@ -123,7 +137,7 @@ class GlobalHotkey(private val onActivated: () -> Unit) {
                     ),
                 )
                 val bindToken = "mb_${tokens.incrementAndGet()}"
-                status("Approve the shortcut in the KDE dialog…")
+                status("Approve the shortcut in the system dialog…")
                 portalRequest(c, bindToken) {
                     portal.BindShortcuts(
                         DBusPath(sessionHandle),
@@ -135,7 +149,17 @@ class GlobalHotkey(private val onActivated: () -> Unit) {
 
                 status("Shortcut active — $combo")
             } catch (e: Exception) {
-                status("Shortcut error: ${e.message}")
+                val msg = e.message.orEmpty()
+                // A Wayland desktop whose portal has no GlobalShortcuts (Cinnamon
+                // or Xfce on Wayland, older GNOME, wlroots compositors).
+                if ("No such interface" in msg || "ServiceUnknown" in msg ||
+                    "not provided" in msg || "UnknownMethod" in msg
+                ) {
+                    status("Your desktop doesn't let apps set shortcuts")
+                    onUnavailable()
+                } else {
+                    status("Shortcut error: $msg")
+                }
             }
         }.apply { isDaemon = true }.start()
     }
@@ -148,6 +172,16 @@ class GlobalHotkey(private val onActivated: () -> Unit) {
      */
     fun rebind(combo: String, onStatus: (String) -> Unit) {
         val status: (String) -> Unit = { println("[hotkey] $it"); onStatus(it) }
+        if (isX11Session) {
+            x11.register(combo, status)
+            return
+        }
+        // Outside KDE there's no kglobalaccel; ask the portal again (GNOME
+        // shows its approval dialog for the new combo).
+        if (!isKde) {
+            register(combo, onStatus)
+            return
+        }
         Thread {
             try {
                 val qtKey = comboToQtKey(combo)
@@ -208,13 +242,38 @@ class GlobalHotkey(private val onActivated: () -> Unit) {
         return ref.get()
     }
 
+    /**
+     * Release the key while the user records a new shortcut, so it reaches the
+     * settings window instead of firing. Only X11 can: a portal binding belongs
+     * to the desktop (the controller ignores its toggles meanwhile).
+     */
+    fun suspend() {
+        if (isX11Session) x11.stop()
+    }
+
+    /** Grab [combo] again once capture ends — the new one, or the old on Escape. */
+    fun resume(combo: String, onStatus: (String) -> Unit) {
+        if (isX11Session) x11.register(combo) { println("[hotkey] $it"); onStatus(it) }
+    }
+
     fun close() {
+        x11.stop()
         try { conn?.disconnect() } catch (_: Exception) {}
         conn = null
     }
 
     companion object {
         private const val SHORTCUT_ID = "dictation"
+
+        /**
+         * A real X server (not XWayland): grab keys directly, no portal. The
+         * Flatpak passes XDG_SESSION_TYPE through from the host session.
+         */
+        val isX11Session: Boolean =
+            System.getenv("XDG_SESSION_TYPE").equals("x11", ignoreCase = true)
+
+        private val isKde: Boolean =
+            System.getenv("XDG_CURRENT_DESKTOP").orEmpty().contains("KDE", ignoreCase = true)
 
         /** "Ctrl+Space" -> "CTRL+space" per the XDG shortcuts trigger format. */
         private fun comboToTrigger(combo: String): String =

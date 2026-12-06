@@ -59,7 +59,7 @@ class AudioRecorder {
     fun isSupported(): Boolean {
         supported?.let { return it }
         val ok = runCatching {
-            ProcessBuilder("pw-record", "--help")
+            ProcessBuilder(if (AudioBackend.pipewire) "pw-record" else "parecord", "--help")
                 .redirectOutput(ProcessBuilder.Redirect.DISCARD)
                 .redirectError(ProcessBuilder.Redirect.DISCARD)
                 .start()
@@ -72,10 +72,8 @@ class AudioRecorder {
     /** Begin capturing into [dest], which must not exist yet. */
     fun start(dest: File) {
         dest.parentFile?.mkdirs()
-        proc = ProcessBuilder(
-            "pw-record", "--rate", "16000", "--channels", "1", "--format", "s16",
-            dest.absolutePath,
-        ).redirectOutput(ProcessBuilder.Redirect.DISCARD)
+        proc = ProcessBuilder(AudioBackend.recordCommand(dest))
+            .redirectOutput(ProcessBuilder.Redirect.DISCARD)
             .redirectError(ProcessBuilder.Redirect.DISCARD)
             .start()
         wav = dest
@@ -290,5 +288,39 @@ class AudioRecorder {
         // Speech peaks well over 1000 within any 200ms window it occupies; a
         // quiet room stays far below this even at its loudest moment.
         const val SILENCE_RMS = 250.0
+    }
+}
+
+/**
+ * PipeWire when the host runs it (most current distros), otherwise PulseAudio
+ * (Ubuntu 22.04, Mint 21 and other still-supported releases). Both tools write
+ * the same plain 44-byte-header WAV, so nothing downstream knows the difference.
+ */
+object AudioBackend {
+    val pipewire: Boolean = run {
+        val runtime = System.getenv("XDG_RUNTIME_DIR").orEmpty()
+        runtime.isNotEmpty() && File(runtime, "pipewire-0").exists()
+    }
+
+    init { println("[audio] backend: ${if (pipewire) "pipewire" else "pulseaudio"}") }
+
+    fun recordCommand(dest: File): List<String> =
+        if (pipewire) {
+            listOf("pw-record", "--rate", "16000", "--channels", "1", "--format", "s16", dest.absolutePath)
+        } else {
+            listOf(
+                "parecord", "--rate=16000", "--channels=1", "--format=s16le",
+                "--file-format=wav", dest.absolutePath,
+            )
+        }
+
+    /** [volume] is linear 0..1. */
+    fun playCommand(file: File, volume: Float): List<String> {
+        val v = volume.coerceIn(0f, 1f)
+        return if (pipewire) {
+            listOf("pw-play", "--volume", v.toString(), file.absolutePath)
+        } else {
+            listOf("paplay", "--volume=${(v * 65536).toInt()}", file.absolutePath)
+        }
     }
 }

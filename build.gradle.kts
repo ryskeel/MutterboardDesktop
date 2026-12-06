@@ -9,7 +9,7 @@ plugins {
 }
 
 group = "com.mutterboard"
-version = "1.6.0"
+version = "1.7.0"
 
 // sherpa-onnx Java API + JNI natives, used to keep the offline Parakeet model
 // warm in-process (a subprocess pays ~1.4s of model load per dictation). Not
@@ -50,6 +50,9 @@ dependencies {
     // D-Bus client for the XDG GlobalShortcuts portal (global hotkey on Wayland).
     implementation("com.github.hypfvieh:dbus-java-core:5.2.0")
     implementation("com.github.hypfvieh:dbus-java-transport-native-unixsocket:5.2.0")
+    // Xlib calls for the X11 global shortcut (XGrabKey) on desktops without
+    // the GlobalShortcuts portal: Cinnamon, MATE, Xfce, GNOME on Xorg.
+    implementation("net.java.dev.jna:jna:5.17.0")
 }
 
 kotlin {
@@ -76,7 +79,7 @@ compose.desktop {
             // From `./gradlew suggestRuntimeModules`.
             modules("java.instrument", "jdk.security.auth", "jdk.unsupported")
             packageName = "Mutterboard"
-            packageVersion = "1.6.0"
+            packageVersion = "1.7.0"
             description = "Voice dictation: Whisper V3 Turbo + Llama refiner, straight to your clipboard."
         }
     }
