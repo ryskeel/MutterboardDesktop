@@ -66,6 +66,16 @@ import java.awt.datatransfer.StringSelection
 enum class Status { IDLE, RECORDING, TRANSCRIBING, DONE, ERROR }
 
 /**
+ * A chat line doesn't end with a period. Only a lone one goes; "?", "!" and an
+ * ellipsis are meant. Identical to the Android app's DictationSession helper.
+ */
+internal fun dropFinalPeriod(text: String): String =
+    if (text.endsWith(".") && !text.endsWith("..")) text.dropLast(1).trimEnd() else text
+
+/** Where dictation runs. Cloud always cleans up; local makes it optional. */
+enum class Engine { CLOUD, LOCAL }
+
+/**
  * Owns the whole record -> Parakeet -> refiner -> clipboard flow and exposes it
  * as observable Compose state. Callbacks arrive on OkHttp threads and write
  * snapshot state directly, which Compose marshals to a recomposition.
@@ -99,6 +109,16 @@ class DictationController {
     var launchAtStartup by mutableStateOf(settings.launchAtStartup)
         private set
     var cleanupEnabled by mutableStateOf(settings.cleanupEnabled)
+        private set
+    var engine by mutableStateOf(
+        when (settings.engine) {
+            "cloud" -> Engine.CLOUD
+            "local" -> Engine.LOCAL
+            else -> if (OfflinePaths.allReady()) Engine.LOCAL else Engine.CLOUD
+        },
+    )
+        private set
+    var apiKey by mutableStateOf(settings.apiKey)
         private set
     var customWords by mutableStateOf(parseWords(settings.vocabulary))
         private set
@@ -146,7 +166,7 @@ class DictationController {
 
         // Warm the engines at startup (autostart, typically) so even the first
         // dictation is fast.
-        if (OfflinePaths.allReady()) warmOffline()
+        if (engine == Engine.LOCAL && OfflinePaths.allReady()) warmOffline()
         // Quiet startup check so the About card can offer an update without a
         // click; failures stay silent here.
         checkForUpdates(silent = true)
@@ -209,10 +229,31 @@ class DictationController {
         cleanupEnabled = v
         settings.cleanupEnabled = v
         if (v) {
-            if (OfflinePaths.allReady()) warmOffline()
+            if (engine == Engine.LOCAL && OfflinePaths.allReady()) warmOffline()
         } else if (status != Status.TRANSCRIBING) {
             LlamaServer.stop()
             modelLoaded = false
+        }
+    }
+
+    fun updateApiKey(v: String) { apiKey = v; settings.apiKey = v }
+
+    /**
+     * Switching to cloud hands the local models' memory straight back — on a
+     * Steam Deck that memory is the game's. Switching to local warms them.
+     * Refused mid-dictation so the take in flight keeps the engine it began on.
+     */
+    fun updateEngine(v: Engine) {
+        if (status == Status.RECORDING || status == Status.TRANSCRIBING) return
+        engine = v
+        settings.engine = if (v == Engine.CLOUD) "cloud" else "local"
+        message = null
+        if (v == Engine.CLOUD) {
+            LlamaServer.stop()
+            WarmParakeet.unload()
+            modelLoaded = false
+        } else if (OfflinePaths.allReady()) {
+            warmOffline()
         }
     }
 
@@ -255,14 +296,13 @@ class DictationController {
 
     /** Put the engines back without waiting for a dictation to do it. */
     fun loadModels() {
-        if (!OfflinePaths.allReady()) return
+        if (engine != Engine.LOCAL || !OfflinePaths.allReady()) return
         warmOffline()
     }
 
     /**
-     * Deletes the local engine from disk. Dictation is unavailable until the
-     * models are downloaded again — there is no cloud left to fall back to, so
-     * this stops the engines rather than switching away from them.
+     * Deletes the local engine from disk. Local dictation is unavailable until
+     * the models are downloaded again; the cloud engine is unaffected.
      */
     fun removeOfflineModels() {
         LlamaServer.stop()
@@ -295,7 +335,7 @@ class DictationController {
                 downloadProgress = null
                 downloadMessage = err
                 offlineReady = OfflinePaths.allReady()
-                if (err == null) warmOffline()
+                if (err == null && engine == Engine.LOCAL) warmOffline()
             },
         ).start()
     }
@@ -309,13 +349,19 @@ class DictationController {
     }
 
     private fun startRecording() {
-        if (!OfflinePaths.allReady()) {
+        if (engine == Engine.CLOUD && apiKey.isBlank()) {
+            status = Status.ERROR
+            message = "Add your Groq API key first."
+            return
+        }
+        if (engine == Engine.LOCAL && !OfflinePaths.allReady()) {
             status = Status.ERROR
             message = "Download the speech models first."
             return
         }
-        // Load both local models while the user is still speaking.
-        warmOffline()
+        // Load the local models (or open the connection to Groq) while the
+        // user is still speaking.
+        if (engine == Engine.LOCAL) warmOffline() else GroqWhisperClient(apiKey).run { warmUp(); close() }
         if (!recorder.isSupported()) {
             status = Status.ERROR
             message = "No microphone input line is available."
@@ -387,7 +433,7 @@ class DictationController {
         durationMs = durationMs,
         audio = wav.name,
         status = TakeStatus.PENDING,
-        engine = "offline",
+        engine = if (engine == Engine.CLOUD) "cloud" else "offline",
     )
 
     /**
@@ -401,10 +447,32 @@ class DictationController {
      */
     private fun transcribe(id: String, wav: java.io.File) {
         armWatchdog(id)
-        val cleanup = cleanupEnabled
-        if (cleanup) LlamaServer.ensureRunning()
+        // A re-transcribe runs on whatever engine is selected now, not the
+        // one the take was first recorded on — that's what makes "retry with
+        // the cloud" work for a take the Deck choked on.
+        val cloud = engine == Engine.CLOUD
+        if (cloud && apiKey.isBlank()) {
+            fail(id, "add your Groq API key to transcribe")
+            return
+        }
+        if (!cloud && !OfflinePaths.allReady()) {
+            fail(id, "download the speech models to transcribe")
+            return
+        }
+        val key = apiKey
+        val cleanup = cloud || cleanupEnabled
+        if (!cloud && cleanup) LlamaServer.ensureRunning()
         modelLoaded = LlamaServer.isRunning()
-        val transcriber: Transcriber = ParakeetTranscriber()
+        val transcriber: Transcriber =
+            if (cloud) {
+                GroqWhisperClient(key).apply {
+                    vocabularyPrompt = customWords.joinToString(", ").ifBlank { null }
+                }
+            } else {
+                ParakeetTranscriber()
+            }
+        // Opened alongside the upload so the cleanup call skips the handshake.
+        val cloudRefiner = if (cloud) Refiner(key).also { it.warmUp() } else null
         val t0 = System.currentTimeMillis()
 
         transcriber.transcribe(wav, guard(id) { result ->
@@ -412,15 +480,25 @@ class DictationController {
             when (result) {
                 is Transcription.Failed -> {
                     transcriber.close()
+                    cloudRefiner?.close()
                     fail(id, result.reason)
                 }
                 is Transcription.Text -> {
-                    val raw = result.value
+                    // Parakeet can't be biased toward the vocabulary the way
+                    // Whisper's prompt is, so fuzzy-correct its output instead —
+                    // the phone does the same on its on-device path.
+                    val words = customWords
+                    val raw = if (!cloud && words.isNotEmpty()) {
+                        TextCorrector.apply(result.value, words)
+                    } else {
+                        result.value
+                    }
                     // Stored before refinement, so even a crash during cleanup
                     // leaves the user's words on disk.
                     store.update(id) { it.copy(raw = raw) }
                     if (raw.isBlank()) {
                         transcriber.close()
+                        cloudRefiner?.close()
                         fail(id, "no speech was recognized in the recording")
                         return@guard
                     }
@@ -432,13 +510,13 @@ class DictationController {
                     }
                     // Refinement is best-effort by design: any failure falls
                     // back to the raw transcript rather than losing the take.
-                    if (!LlamaServer.awaitHealthy()) {
+                    if (!cloud && !LlamaServer.awaitHealthy()) {
                         println("[timing] parakeet=${tTranscribed - t0}ms refine=skipped (server down)")
                         transcriber.close()
                         succeed(id, raw, raw)
                         return@guard
                     }
-                    val refiner = Refiner()
+                    val refiner = cloudRefiner ?: Refiner()
                     refiner.refine(raw, guard(id) { refined ->
                         refiner.close()
                         transcriber.close()
@@ -470,11 +548,10 @@ class DictationController {
 
     /** Commit a finished take, and deliver it if it's the one the user is waiting on. */
     private fun succeed(id: String, raw: String, text: String) {
-        // Trailing space after sentence-ending punctuation, same as the Android
-        // IME, so the next dictation doesn't run into this one.
-        val finished = text.trimEnd().let {
-            if (it.endsWith('.') || it.endsWith('!') || it.endsWith('?')) "$it " else it
-        }
+        // Same as the Android IME's commit: no message ends with a lone
+        // period (a chat line doesn't), and a trailing space so the next
+        // dictation doesn't run into this one.
+        val finished = dropFinalPeriod(text.trimEnd()) + " "
         store.update(id) {
             it.copy(status = TakeStatus.DONE, raw = raw, text = finished, error = "")
         }
@@ -532,12 +609,17 @@ class DictationController {
             store.update(id) { it.copy(error = "The audio for this take is gone.") }
             return
         }
-        if (!OfflinePaths.allReady()) {
+        if (engine == Engine.CLOUD && apiKey.isBlank()) {
+            store.update(id) { it.copy(error = "Add your Groq API key first.") }
+            return
+        }
+        if (engine == Engine.LOCAL && !OfflinePaths.allReady()) {
             store.update(id) { it.copy(error = "Download the speech models first.") }
             return
         }
         retrying = retrying + id
-        store.update(id) { it.copy(status = TakeStatus.PENDING, error = "") }
+        val engineName = if (engine == Engine.CLOUD) "cloud" else "offline"
+        store.update(id) { it.copy(status = TakeStatus.PENDING, error = "", engine = engineName) }
         transcribe(id, wav)
     }
 
@@ -947,6 +1029,8 @@ private fun MainScreen(
     onRestart: () -> Unit,
 ) {
     var showRemoveModels by remember { mutableStateOf(false) }
+    var showKeyDialog by remember { mutableStateOf(false) }
+    var showRemoveKey by remember { mutableStateOf(false) }
     var showClearHistory by remember { mutableStateOf(false) }
 
     // Compose desktop doesn't drop text-field focus when you click elsewhere,
@@ -976,6 +1060,8 @@ private fun MainScreen(
             Spacer(Modifier.height(12.dp))
             TranscriptionCard(
                 controller = controller,
+                onAddKey = { showKeyDialog = true },
+                onRequestRemoveKey = { showRemoveKey = true },
                 onRequestRemoveModels = { showRemoveModels = true },
             )
 
@@ -995,10 +1081,6 @@ private fun MainScreen(
             Spacer(Modifier.height(12.dp))
             ShortcutCard(controller, onShortcutCaptured)
 
-            Spacer(Modifier.height(24.dp))
-            SectionHeader("Cleanup")
-            Spacer(Modifier.height(12.dp))
-            CleanupCard(controller)
 
             Spacer(Modifier.height(24.dp))
             SectionHeader("Sounds")
@@ -1044,6 +1126,19 @@ private fun MainScreen(
         }
     }
 
+    if (showKeyDialog) {
+        ApiKeyDialog(
+            initial = controller.apiKey,
+            onDismiss = { showKeyDialog = false },
+            onSave = { controller.updateApiKey(it.trim()); showKeyDialog = false },
+        )
+    }
+    if (showRemoveKey) {
+        RemoveKeyDialog(
+            onDismiss = { showRemoveKey = false },
+            onConfirm = { controller.updateApiKey(""); showRemoveKey = false },
+        )
+    }
     if (showRemoveModels) {
         RemoveModelsDialog(
             onDismiss = { showRemoveModels = false },
@@ -1137,66 +1232,245 @@ private fun BrandCard(content: @Composable ColumnScope.() -> Unit) {
 }
 
 /**
- * The speech engine's one card. There is no engine picker any more: dictation
- * is Parakeet + Qwen on this computer, full stop, so all this reports is
- * whether those models are on disk — and offers to fetch them if not.
+ * Engine picker, mirroring the Android app: two radio options in one card,
+ * each revealing its own setup inline when selected. Cloud is Groq Whisper +
+ * Qwen through the user's key and always cleans up — there's nothing to save
+ * by skipping it. Offline is Parakeet on this machine, with cleanup as an
+ * opt-in sub-option because the local Qwen pass is the expensive part.
  */
 @Composable
 private fun TranscriptionCard(
     controller: DictationController,
+    onAddKey: () -> Unit,
+    onRequestRemoveKey: () -> Unit,
     onRequestRemoveModels: () -> Unit,
 ) {
     BrandCard {
         Column(Modifier.fillMaxWidth().padding(16.dp)) {
-            Text("On this computer", fontWeight = FontWeight.Medium)
-            Text(
-                "Parakeet transcribes and Qwen tidies up, both running locally. " +
-                    "No internet, no API key, nothing leaves the machine.",
-                fontSize = 12.sp,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            EngineOption(
+                title = "Cloud",
+                subtitle = "(Recommended) Fastest, and always cleaned up. Uses your Groq API key.",
+                selected = controller.engine == Engine.CLOUD,
+                onSelect = { controller.updateEngine(Engine.CLOUD) },
+            ) {
+                if (controller.apiKey.isBlank()) {
+                    FieldButton(text = "Add API key", enabled = true, onClick = onAddKey)
+                } else {
+                    SavedKeyRow(onRequestEdit = onAddKey, onRequestRemove = onRequestRemoveKey)
+                }
+            }
+            HorizontalDivider(
+                modifier = Modifier.padding(start = 48.dp, top = 2.dp, bottom = 2.dp),
+                color = MaterialTheme.colorScheme.outlineVariant,
             )
-            Spacer(Modifier.height(10.dp))
-            val progress = controller.downloadProgress
-            when {
-                progress != null -> {
-                    LinearProgressIndicator(
-                        progress = { progress },
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    Spacer(Modifier.height(6.dp))
-                    Text(
-                        controller.downloadMessage ?: "Downloading…",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-                controller.offlineReady -> {
-                    ModelsPill(onRequestRemove = onRequestRemoveModels)
-                }
-                else -> {
-                    Text(
-                        "Dictation needs these before it can run.",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    Spacer(Modifier.height(6.dp))
-                    FieldButton(
-                        text = "Download models (5.5 GB)",
-                        enabled = true,
-                        onClick = { controller.downloadOfflineModels() },
-                    )
-                    controller.downloadMessage?.let {
+            EngineOption(
+                title = "Offline",
+                subtitle = "Runs fully on this computer. No internet or key.",
+                selected = controller.engine == Engine.LOCAL,
+                onSelect = { controller.updateEngine(Engine.LOCAL) },
+            ) {
+                val progress = controller.downloadProgress
+                when {
+                    progress != null -> {
+                        LinearProgressIndicator(
+                            progress = { progress },
+                            modifier = Modifier.fillMaxWidth(),
+                        )
                         Spacer(Modifier.height(6.dp))
                         Text(
-                            it,
+                            controller.downloadMessage ?: "Downloading…",
                             style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.error,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
+                    }
+                    controller.offlineReady -> {
+                        ModelsPill(onRequestRemove = onRequestRemoveModels)
+                        Spacer(Modifier.height(12.dp))
+                        CleanupRow(controller)
+                    }
+                    else -> {
+                        FieldButton(
+                            text = "Download models (5.5 GB)",
+                            enabled = true,
+                            onClick = { controller.downloadOfflineModels() },
+                        )
+                        controller.downloadMessage?.let {
+                            Spacer(Modifier.height(6.dp))
+                            Text(
+                                it,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.error,
+                            )
+                        }
                     }
                 }
             }
         }
     }
+}
+
+/**
+ * One selectable engine: a radio row, with the option's setup content shown
+ * inline (indented under the label) only while selected.
+ */
+@Composable
+private fun EngineOption(
+    title: String,
+    subtitle: String,
+    selected: Boolean,
+    onSelect: () -> Unit,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+            ) { onSelect() },
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.padding(vertical = 6.dp),
+        ) {
+            BrandRadio(selected = selected, onClick = onSelect)
+            Column {
+                Text(title, fontWeight = FontWeight.Medium)
+                Text(
+                    subtitle,
+                    fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+        if (selected) {
+            Column(Modifier.padding(start = 48.dp, top = 6.dp, bottom = 8.dp), content = content)
+        }
+    }
+}
+
+/** Offline-only cleanup switch; off pastes Parakeet's raw transcript and keeps the LLM unloaded. */
+@Composable
+private fun CleanupRow(controller: DictationController) {
+    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+        Column(Modifier.weight(1f)) {
+            Text("Clean up text", fontWeight = FontWeight.Medium, fontSize = 14.sp)
+            Text(
+                "Tidies punctuation and filler words. Slower, and needs a strong GPU — " +
+                    "turn off on a Steam Deck or laptop.",
+                fontSize = 12.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        Spacer(Modifier.width(12.dp))
+        BrandSwitch(
+            checked = controller.cleanupEnabled,
+            onCheckedChange = { controller.updateCleanupEnabled(it) },
+        )
+    }
+}
+
+/**
+ * Inline saved-key chip, ported from the Android app: an accent pill confirming
+ * the key is saved, with edit and delete icons. The raw key is never shown.
+ */
+@Composable
+private fun SavedKeyRow(onRequestEdit: () -> Unit, onRequestRemove: () -> Unit) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier
+            .clip(RoundedCornerShape(12.dp))
+            .background(accentContainerColor)
+            .padding(start = 12.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+    ) {
+        Icon(
+            imageVector = Icons.Rounded.Check,
+            contentDescription = null,
+            tint = onAccentContainerColor,
+            modifier = Modifier.size(16.dp),
+        )
+        Spacer(Modifier.width(6.dp))
+        Text("API key saved", fontSize = 12.sp, color = onAccentContainerColor)
+        Spacer(Modifier.width(8.dp))
+        IconButton(onClick = onRequestEdit, modifier = Modifier.size(32.dp)) {
+            Icon(
+                imageVector = Icons.Rounded.Edit,
+                contentDescription = "Edit key",
+                tint = onAccentContainerColor,
+                modifier = Modifier.size(20.dp),
+            )
+        }
+        IconButton(onClick = onRequestRemove, modifier = Modifier.size(32.dp)) {
+            Icon(
+                imageVector = Icons.Rounded.DeleteOutline,
+                contentDescription = "Remove key",
+                tint = onAccentContainerColor,
+                modifier = Modifier.size(20.dp),
+            )
+        }
+    }
+}
+
+@Composable
+private fun ApiKeyDialog(initial: String, onDismiss: () -> Unit, onSave: (String) -> Unit) {
+    var draft by remember { mutableStateOf(initial) }
+    var showKey by remember { mutableStateOf(false) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Groq API key") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Box(Modifier.weight(1f)) {
+                        DesktopField(
+                            value = draft,
+                            onValueChange = { draft = it },
+                            placeholder = "gsk_…",
+                            singleLine = true,
+                            password = !showKey,
+                        )
+                    }
+                    Spacer(Modifier.width(4.dp))
+                    TextButton(onClick = { showKey = !showKey }) {
+                        Text(if (showKey) "Hide" else "Show")
+                    }
+                }
+                TextButton(
+                    onClick = { openUrl("https://console.groq.com/keys") },
+                    contentPadding = PaddingValues(0.dp),
+                ) { Text("Need a key? Get one from Groq") }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = { onSave(draft) }, enabled = draft.isNotBlank()) { Text("Done") }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel") }
+        },
+    )
+}
+
+@Composable
+private fun RemoveKeyDialog(onDismiss: () -> Unit, onConfirm: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Remove the API key?") },
+        text = {
+            Text(
+                "This deletes your saved Groq key from this computer. Cloud dictation " +
+                    "won't work until you add one again.",
+            )
+        },
+        confirmButton = {
+            TextButton(onClick = onConfirm) {
+                Text("Remove", color = MaterialTheme.colorScheme.error)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel") }
+        },
+    )
 }
 
 /** Accent confirmation pill for the downloaded models. */
@@ -1259,8 +1533,8 @@ private fun RemoveModelsDialog(onDismiss: () -> Unit, onConfirm: () -> Unit) {
         title = { Text("Remove the speech models?") },
         text = {
             Text(
-                "This frees about 5.5 GB. Dictation won't work until you download " +
-                    "them again, which you can do anytime.",
+                "This frees about 5.5 GB. Offline dictation won't work until you " +
+                    "download them again, which you can do anytime.",
             )
         },
         confirmButton = {
@@ -1431,33 +1705,6 @@ private fun SoundsCard(controller: DictationController) {
                     )
                 }
             }
-        }
-    }
-}
-
-/** Cleanup on/off; off pastes Parakeet's raw transcript and keeps the LLM unloaded. */
-@Composable
-private fun CleanupCard(controller: DictationController) {
-    BrandCard {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier.fillMaxWidth().padding(16.dp),
-        ) {
-            Column(Modifier.weight(1f)) {
-                Text("Clean up text", fontWeight = FontWeight.Medium)
-                Spacer(Modifier.height(2.dp))
-                Text(
-                    "Tidies punctuation and filler words with a local AI model. " +
-                        "Turn off to paste the raw transcript and save memory.",
-                    fontSize = 13.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-            Spacer(Modifier.width(12.dp))
-            BrandSwitch(
-                checked = controller.cleanupEnabled,
-                onCheckedChange = { controller.updateCleanupEnabled(it) },
-            )
         }
     }
 }

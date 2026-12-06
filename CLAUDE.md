@@ -71,6 +71,18 @@ serious case.
 Run the app in a terminal (`flatpak run io.github.ryskeel.Mutterboard`) to see
 `[audio]`, `[split]`, `[dictation]`, `[timing]`, and `[paste]` logging.
 
+## Engines (1.6.0)
+
+Cloud is back (removed in 1.4.0, restored 2026-12-06): `GroqWhisperClient` +
+`Refiner(cloudKey)` hitting Groq with the Android app's model
+(`qwen/qwen3.8-27b`). Cloud always cleans up; the **Clean up text** switch
+belongs to Offline only. Switching to Cloud unloads Parakeet and llama-server.
+
+**Output must match the Android app** (`~/Coding Projects/Mutterboard`):
+the `SYSTEM_PROMPT` in `Refiner.kt` is a verbatim copy of `GroqRefiner.kt`'s,
+`dropFinalPeriod` mirrors `DictationSession`'s, and `TextCorrector.kt` is a
+straight copy. When the phone's prompt or post-processing changes, copy it here.
+
 ## Working on this project
 
 - **Verify by running it.** Build with `./gradlew installDesktop` (installs to
@@ -88,7 +100,9 @@ Run the app in a terminal (`flatpak run io.github.ryskeel.Mutterboard`) to see
   `flatpak run io.github.ryskeel.Mutterboard --toggle` instead (it signals the
   running instance over the single-instance socket).
 - **Building:** `./gradlew` and `build-flatpak.sh` need `JAVA_HOME` set on a
-  machine with no system Java — point it at `~/.jdks/jdk-21*`.
+  machine with no system Java — point it at `~/.jdks/jdk-21*`. On the Mint
+  machine `gradle.properties`' `org.gradle.java.home` (a Bazzite brew path)
+  doesn't exist; pass `-Dorg.gradle.java.home=$JAVA_HOME` too.
 - **Audio capture must stay on `pw-record`.** `javax.sound` opens a line in
   this Compose/AWT process but returns digital silence; a bare JVM program
   records fine. Don't "simplify" it back.

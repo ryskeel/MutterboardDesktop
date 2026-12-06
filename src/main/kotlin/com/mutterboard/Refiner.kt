@@ -10,15 +10,19 @@ import java.util.concurrent.TimeUnit
 
 /**
  * The cleanup pass that makes the output "just right": prompt and the
- * isInvented hard gate are the Android app's, unchanged.
+ * isInvented hard gate are the Android app's (GroqRefiner), copied verbatim —
+ * keep them in step so the desktop and the phone produce the same text.
  *
- * Talks to the local llama.cpp server ([LlamaServer]) over its OpenAI-compatible
- * chat-completions endpoint — Qwen3 on this machine, no network and no key.
- * Was once pointed at Groq as well; that path is gone, so the Qwen specifics
- * (thinking disabled via the chat template, a defensive strip of any <think>
- * block, and the em-dash softener) are now unconditional rather than flagged.
+ * Two backends behind one OpenAI-compatible chat-completions call. With no
+ * [cloudKey] it talks to the local llama.cpp server ([LlamaServer]) — Qwen3 on
+ * this machine, thinking disabled via the chat template. With a key it talks
+ * to Groq, using the same model and request the Android app sends
+ * (reasoning_effort none, output budgeted from the input). Both get the
+ * defensive <think> strip and the em-dash softener.
  */
-class Refiner {
+class Refiner(private val cloudKey: String? = null) {
+
+    private val cloud get() = cloudKey != null
 
     // A whole-call ceiling so a stalled refine can't leave a dictation
     // suspended forever; the raw transcript is delivered instead.
@@ -130,23 +134,11 @@ class Refiner {
     }
 
     private fun refineOne(text: String, onResult: (String?) -> Unit) {
-        val messages = JSONArray().apply {
-            put(message("system", "$SYSTEM_PROMPT /no_think"))
-            put(message("user", text))
-        }
-        val payload = JSONObject().apply {
-            put("model", LlamaServer.MODEL)
-            put("temperature", 0)
-            put("messages", messages)
-            put("chat_template_kwargs", JSONObject().put("enable_thinking", false))
-        }
-        val request = Request.Builder()
-            .url("${LlamaServer.BASE_URL}/chat/completions")
-            .post(payload.toString().toRequestBody(JSON))
-            .build()
+        val request = if (cloud) groqRequest(text) else localRequest(text)
 
         client.newCall(request).enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
+                println("[refine] request failed: ${e.message}")
                 onResult(null)
             }
 
@@ -156,6 +148,7 @@ class Refiner {
                 // and a throw on an OkHttp thread would strand it for good.
                 val refined = try {
                     val body = response.body?.string()
+                    if (!response.isSuccessful) println("[refine] HTTP ${response.code}: ${body?.take(300)}")
                     if (!response.isSuccessful || body == null) null else parseContent(body)
                 } catch (e: Exception) {
                     println("[refine] failed to read response: ${e.message}")
@@ -188,6 +181,56 @@ class Refiner {
         })
     }
 
+    private fun localRequest(text: String): Request {
+        val messages = JSONArray().apply {
+            put(message("system", "$SYSTEM_PROMPT /no_think"))
+            put(message("user", text))
+        }
+        val payload = JSONObject().apply {
+            put("model", LlamaServer.MODEL)
+            put("temperature", 0)
+            put("messages", messages)
+            put("chat_template_kwargs", JSONObject().put("enable_thinking", false))
+        }
+        return Request.Builder()
+            .url("${LlamaServer.BASE_URL}/chat/completions")
+            .post(payload.toString().toRequestBody(JSON))
+            .build()
+    }
+
+    private fun groqRequest(text: String): Request {
+        val messages = JSONArray().apply {
+            put(message("system", SYSTEM_PROMPT))
+            put(message("user", text))
+        }
+        val payload = JSONObject().apply {
+            put("model", CLOUD_MODEL)
+            put("temperature", 0)
+            // Qwen on Groq can reason by default, which costs seconds; off.
+            put("reasoning_effort", "none")
+            // Groq admits a request only if its expected output fits the
+            // tier's per-minute token budget; with no cap it assumes 2048 and
+            // rejects with 429. Output length tracks input, so budget from it.
+            put("max_tokens", ((text.length / 4) * 2 + 64).coerceIn(128, 900))
+            put("messages", messages)
+        }
+        return Request.Builder()
+            .url("https://api.groq.com/openai/v1/chat/completions")
+            .header("Authorization", "Bearer $cloudKey")
+            .post(payload.toString().toRequestBody(JSON))
+            .build()
+    }
+
+    /** Open a pooled TLS connection to Groq ahead of the request. Cloud only. */
+    fun warmUp() {
+        if (!cloud) return
+        val request = Request.Builder().url("https://api.groq.com/").head().build()
+        client.newCall(request).enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {}
+            override fun onResponse(call: Call, response: Response) { response.close() }
+        })
+    }
+
     fun close() {
         val doomed = client
         Thread {
@@ -206,9 +249,12 @@ class Refiner {
             .getJSONObject("message")
             .getString("content")
             .replace(Regex("(?s)<think>.*?</think>"), "")
-            // Qwen sometimes reaches for an em dash despite the prompt's style
-            // rules; soften it to the comma the prompt asks for.
-            .replace(Regex("\\s*[—–]\\s*"), ", ")
+            .let {
+                // The small local Qwen reaches for an em dash despite the
+                // prompt's style rules; soften it to the comma the prompt asks
+                // for. The cloud pass is left exactly as the phone's.
+                if (cloud) it else it.replace(Regex("\\s*[—–]\\s*"), ", ")
+            }
             .trim()
         val unwrapped = stripWrappingQuotes(content)
         unwrapped.ifBlank { null }
@@ -264,6 +310,9 @@ class Refiner {
     companion object {
         private const val DEBUG = true
 
+        /** The Android app's cloud cleanup model; keep the two in step. */
+        private const val CLOUD_MODEL = "qwen/qwen3.8-27b"
+
         // ~3 minutes of speech still goes in one request; past that, ~300-word
         // chunks (≈400 tokens each way) sit far inside the context.
         private const val MAX_WHOLE_WORDS = 450
@@ -278,7 +327,7 @@ class Refiner {
                 "The user's message is the single user turn. It came from a speech-to-text model " +
                 "and may contain filler words, false starts, and missing or wrong punctuation.\n\n" +
                 "This is an edit, NOT a rewrite. The words are already correct. Make only these " +
-                "two kinds of change:\n" +
+                "three kinds of change:\n" +
                 "1. Delete filler and disfluencies: um, uh, false starts, and filler uses of " +
                 "\"like\", \"you know\", \"I mean\". Keep \"like\" or " +
                 "\"you know\" when they carry real meaning. Collapse accidental repetition: when " +
@@ -300,13 +349,41 @@ class Refiner {
                 "clean sentences. Use commas only within a sentence. A question ends with a " +
                 "question mark. Never use semicolons, colons, em dashes, parentheses, or " +
                 "bullet/numbered lists. If the person lists things, keep it as one natural sentence " +
-                "with commas, not a list.\n\n" +
+                "with commas, not a list.\n" +
+                "3. Carry out a spelling instruction, then delete it. Sometimes the user spells a "  +
+                "word out letter by letter because they know the speech-to-text model will get it " +
+                "wrong — \"the Townsend Y, like spelled W-Y-E\", \"my friend Kaitlyn, that's " +
+                "K-A-I-T-L-Y-N\". Those letters are an instruction addressed to YOU, not part of " +
+                "the message. THE LETTERS ARE AUTHORITATIVE: when they disagree with how the " +
+                "speech-to-text model spelled the word — even by a single letter, even when its " +
+                "spelling looks more correct or more standard to you — THE LETTERS WIN. " +
+                "\"the Mexican place is Las Fuentes, spelled L-A-S-F-U-E-N-T-A-S\" becomes " +
+                "\"the Mexican place is Las Fuentas\", NOT \"Las Fuentes\". Spell the word the " +
+                "way the letters say, put it in place of the " +
+                "model's earlier attempt at that word, and delete the letters and their lead-in " +
+                "(\"like spelled\", \"that's spelled\", \"spelled\", \"as in\") entirely. So " +
+                "\"this thing called the Townsend Y, like spelled W-Y-E\" becomes \"this thing " +
+                "called the Townsend Wye\". The word must appear EXACTLY ONCE in your output — " +
+                "NEVER leave both the model's attempt and the spelled-out version. When the " +
+                "spelling instruction is the sentence's whole predicate, delete the whole " +
+                "predicate: \"Oh yeah, Las Fuentas is spelled L-A-S-F-U-E-N-T-A-S\" becomes " +
+                "\"Oh yeah, Las Fuentas\", never \"Las Fuentas is spelled Las Fuentas\". " +
+                "Do this ONLY when the letters clearly spell out a word " +
+                "the user just said or is introducing. Leave a genuine initialism, acronym or code " +
+                "alone — \"send me the PDF\", \"he works at IBM\", \"my confirmation is A-4-7-J\" " +
+                "all stay exactly as said.\n\n" +
                 "Hard rules:\n" +
-                "- Every word you KEEP must stay exactly as the user said it, in the same order. " +
+                "- Every word you KEEP must stay exactly as the user said it, in the same order, " +
+                "with ONE exception: a word the user spelled out letter by letter is respelled to " +
+                "match those letters, per rule 3. That exception is the only way a kept word may " +
+                "change. " +
                 "Do NOT swap in synonyms, reorder words, reword, or rephrase anything. The ONLY " +
-                "words you may remove are filler.\n" +
+                "words you may remove are filler, and the letters of a spelling instruction you have " +
+                "already carried out under rule 3.\n" +
                 "- Do NOT merge or split words: keep \"I am\" as \"I am\" and \"going to\" as " +
-                "\"going to\". You may fix casing and add a missing apostrophe (\"im\" to \"I'm\"), " +
+                "\"going to\". You may fix casing, add a missing apostrophe (\"im\" to \"I'm\"), " +
+                "and respell a word the user spelled out under rule 3 (\"Katie\" to \"Katy\" when " +
+                "they said K-A-T-Y), " +
                 "but never turn one word into two or two words into one.\n" +
                 "- Do NOT change the tone or make it more formal, polite, happy, or professional. " +
                 "Do NOT add or remove meaning. It must read like a real person texting, never " +
@@ -320,7 +397,8 @@ class Refiner {
                 "filler, accidental repeats of the same point, and a stray caption sign-off. Never " +
                 "summarize, condense, or drop unique content — if something might be a separate " +
                 "point rather than a repeat, keep it.\n" +
-                "- CRITICAL: never add content that was not said, and never output any of the " +
+                "- CRITICAL: never add content that was not said — re-spelling a word the user spelled " +
+                "out for you is NOT adding content — and never output any of the " +
                 "example sentences below — they only show the style. If the message is empty, only " +
                 "noise, or unintelligible, return it unchanged.\n\n" +
                 "Return ONLY the edited message. No preamble, no quotes, no explanation.\n\n" +
@@ -357,6 +435,10 @@ class Refiner {
                 "later i had some blueberries\n" +
                 "Output: For the side I had a serving of chips. And then a bit later I had some " +
                 "blueberries.\n\n" +
+                "Input: we went out to this place called the townsend y like spelled w y e and it was " +
+                "packed but honestly still worth it\n" +
+                "Output: We went out to this place called the Townsend Wye. It was packed but " +
+                "honestly still worth it.\n\n" +
                 "Input: we could probably hike until two and then head back yeah so hike until two " +
                 "anyway let me know what you think\n" +
                 "Output: We could probably hike until two and then head back. Let me know what you " +

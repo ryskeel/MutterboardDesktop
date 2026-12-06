@@ -27,13 +27,18 @@ remote (standard on most distros — the needed runtime installs automatically).
 Built and tested on Bazzite with KDE Plasma; the global shortcut and tray icon
 are KDE-native, so KDE is the smoothest experience today.
 
-## Everything runs on your computer
+## Cloud or offline
 
-There is no cloud mode and no API key. One in-app download (about 5.5 GB)
-fetches the Parakeet speech model and a Qwen cleanup model; they use your GPU
-when available and fall back to CPU. Dictation doesn't work until that download
-finishes — and after it does, your voice never leaves the machine, with or
-without a network connection.
+Pick one in settings, the same choice as the Android app:
+
+- **Cloud** (recommended) — paste in your own
+  [Groq API key](https://console.groq.com/keys). Whisper transcribes and a
+  Qwen model cleans up, usually in about a second. Nothing to download, and it
+  runs well on modest hardware like a Steam Deck.
+- **Offline** — one in-app download (about 5.5 GB) fetches the Parakeet speech
+  model and a Qwen cleanup model; after that your voice never leaves the
+  machine. The **Clean up text** switch underneath turns off the local cleanup
+  pass on machines without a strong GPU.
 
 ## Your recordings are kept
 
