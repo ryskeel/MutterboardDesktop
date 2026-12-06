@@ -8,9 +8,9 @@ import java.util.Properties
  * dir (~/.config/mutterboard/settings.properties). The desktop analogue of the
  * Android app's SharedPreferences.
  *
- * No API key lives here any more: dictation runs entirely on this machine, so
- * there is no service to authenticate to. A key left over from an older version
- * is simply ignored rather than migrated away.
+ * The Groq API key lives here in plain text, like the Android app's prefs; the
+ * file is in the user's own config dir (the Flatpak's private one when
+ * sandboxed).
  */
 class Settings {
     private val configDir: File = run {
@@ -51,7 +51,21 @@ class Settings {
         set(value) { props.setProperty("soundVolume", value.coerceIn(0f, 1f).toString()); save() }
 
     /**
-     * Run the Qwen cleanup pass after Parakeet. Off pastes the raw transcript
+     * "cloud" (Groq Whisper + Qwen, needs [apiKey]) or "local" (Parakeet +
+     * optional Qwen on this machine). Null until the user has chosen; the
+     * controller then picks local if the models are already on disk, since
+     * that is what every install before the cloud engine came back was using.
+     */
+    var engine: String?
+        get() = props.getProperty("engine")
+        set(value) { if (value == null) props.remove("engine") else props.setProperty("engine", value); save() }
+
+    var apiKey: String
+        get() = props.getProperty("apiKey", "")
+        set(value) { props.setProperty("apiKey", value); save() }
+
+    /**
+     * Local engine only: run the Qwen cleanup pass after Parakeet. Off pastes the raw transcript
      * and never starts llama-server, which keeps the GPU/RAM free on weaker
      * machines (a Steam Deck sharing memory with a game).
      */

@@ -8,9 +8,10 @@
   <description>
     <p>
       Press a global shortcut, speak, and get cleaned-up text on your clipboard,
-      pasted into whatever you were typing. Everything runs offline on your own
+      pasted into whatever you were typing. Run it in the cloud with your own
+      Groq API key for the fastest results, or fully offline on your own
       machine — Parakeet for speech-to-text and Qwen for the cleanup pass — so
-      no audio leaves your computer and no API key is needed.
+      no audio leaves your computer.
     </p>
   </description>
   <launchable type="desktop-id">io.github.ryskeel.Mutterboard.desktop</launchable>
@@ -21,6 +22,18 @@
   </developer>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="1.6.0" date="2026-12-06">
+      <description>
+        <p>Cloud mode is back, matching the Android app: add your Groq API key
+        and dictation transcribes and cleans up in about a second, with no
+        local models needed. Offline mode is still there, and its Clean up
+        text switch now sits right under it so slower machines can turn it
+        off.</p>
+        <p>Output now matches the phone: no period at the end of a message,
+        words you spell out letter by letter come out spelled that way, and
+        offline dictation corrects toward your vocabulary.</p>
+      </description>
+    </release>
     <release version="1.5.0" date="2026-11-20">
       <description>
         <p>The new Mutterboard look from the Android app: a greyscale palette
