@@ -347,7 +347,16 @@ class DictationController {
 
     private var lastToggleAt = 0L
 
+    /** Set while the shortcut box is recording a new combo; toggles are ignored. */
+    @Volatile private var capturingShortcut = false
+    fun setCapturingShortcut(v: Boolean) { capturingShortcut = v }
+
     fun toggle() {
+        // Covers paths the app can't suspend, like a desktop shortcut running --toggle.
+        if (capturingShortcut) {
+            println("[dictation] toggle ignored while setting the shortcut")
+            return
+        }
         // One key press can arrive twice: the app's own grab plus a desktop
         // shortcut running --toggle (the old advice on Cinnamon), both bound to
         // the same key. Start-then-stop in a few ms would lose the take.
@@ -896,8 +905,21 @@ private fun runApp(
                     controller = controller,
                     onShortcutCaptured = { combo ->
                         controller.updateShortcut(combo)
-                        // Apply immediately via kglobalaccel — no restart, no dialog.
-                        hotkey.rebind(combo) { controller.reportHotkeyStatus(it) }
+                        // X11 re-grabs when capture ends (below); elsewhere apply
+                        // now — via kglobalaccel on KDE, the portal otherwise.
+                        if (!GlobalHotkey.isX11Session) {
+                            hotkey.rebind(combo) { controller.reportHotkeyStatus(it) }
+                        }
+                    },
+                    // While the box waits for keys, the shortcut must do nothing:
+                    // pressing the current key to re-enter it shouldn't dictate.
+                    onShortcutCapturing = { active ->
+                        controller.setCapturingShortcut(active)
+                        if (active) {
+                            hotkey.suspend()
+                        } else {
+                            hotkey.resume(controller.shortcut) { controller.reportHotkeyStatus(it) }
+                        }
                     },
                     onRestart = {
                         Updater.relaunch()
@@ -1058,6 +1080,7 @@ private val BrandFont = FontFamily(Font("montserrat_black.ttf", FontWeight.Black
 private fun MainScreen(
     controller: DictationController,
     onShortcutCaptured: (String) -> Unit,
+    onShortcutCapturing: (Boolean) -> Unit,
     onRestart: () -> Unit,
 ) {
     var showRemoveModels by remember { mutableStateOf(false) }
@@ -1111,7 +1134,7 @@ private fun MainScreen(
             Spacer(Modifier.height(24.dp))
             SectionHeader("Shortcut")
             Spacer(Modifier.height(12.dp))
-            ShortcutCard(controller, onShortcutCaptured)
+            ShortcutCard(controller, onShortcutCaptured, onShortcutCapturing)
 
 
             Spacer(Modifier.height(24.dp))
@@ -1670,7 +1693,11 @@ private fun WordBadge(word: String, onRemove: () -> Unit) {
 }
 
 @Composable
-private fun ShortcutCard(controller: DictationController, onCapture: (String) -> Unit) {
+private fun ShortcutCard(
+    controller: DictationController,
+    onCapture: (String) -> Unit,
+    onCapturingChange: (Boolean) -> Unit,
+) {
     BrandCard {
         Column(Modifier.fillMaxWidth().padding(16.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -1680,7 +1707,11 @@ private fun ShortcutCard(controller: DictationController, onCapture: (String) ->
                     modifier = Modifier.weight(1f),
                 )
                 Spacer(Modifier.width(12.dp))
-                ShortcutButton(value = controller.shortcut, onCapture = onCapture)
+                ShortcutButton(
+                    value = controller.shortcut,
+                    onCapture = onCapture,
+                    onCapturingChange = onCapturingChange,
+                )
             }
             // The button already shows the combo; only surface the status when
             // something needs attention (approval prompt, bind errors).
@@ -2201,7 +2232,11 @@ private fun DesktopField(
  * the capture state flashing on and instantly off.)
  */
 @Composable
-private fun ShortcutButton(value: String, onCapture: (String) -> Unit) {
+private fun ShortcutButton(
+    value: String,
+    onCapture: (String) -> Unit,
+    onCapturingChange: (Boolean) -> Unit = {},
+) {
     val focusRequester = remember { FocusRequester() }
     val focusManager = LocalFocusManager.current
     var capturing by remember { mutableStateOf(false) }
@@ -2223,6 +2258,7 @@ private fun ShortcutButton(value: String, onCapture: (String) -> Unit) {
                 .border(2.dp, MaterialTheme.colorScheme.outline, shape)
                 .focusRequester(focusRequester)
                 .onFocusChanged { state ->
+                    if (capturing != state.isFocused) onCapturingChange(state.isFocused)
                     capturing = state.isFocused
                     if (!state.isFocused) {
                         held.clear()
@@ -2244,8 +2280,15 @@ private fun ShortcutButton(value: String, onCapture: (String) -> Unit) {
                         e.type == KeyEventType.KeyUp -> {
                             held.remove(e.key)
                             if (held.isEmpty()) {
-                                if (combo.isNotEmpty()) onCapture(combo.joinToString("+"))
-                                focusManager.clearFocus()
+                                // Modifiers alone ("Ctrl+Shift") aren't a shortcut:
+                                // keep waiting for a combo with a real key in it.
+                                val hasKey = combo.any { it !in MODIFIER_NAMES }
+                                if (hasKey) {
+                                    onCapture(combo.joinToString("+"))
+                                    focusManager.clearFocus()
+                                } else {
+                                    combo = emptyList()
+                                }
                             }
                             true
                         }
@@ -2269,6 +2312,8 @@ private fun ShortcutButton(value: String, onCapture: (String) -> Unit) {
         }
     }
 }
+
+private val MODIFIER_NAMES = setOf("Ctrl", "Alt", "Shift", "Super")
 
 /** The held keys as displayable combo parts: modifiers in a fixed order first. */
 private fun comboOf(held: Collection<Key>): List<String> {

@@ -242,6 +242,20 @@ class GlobalHotkey(
         return ref.get()
     }
 
+    /**
+     * Release the key while the user records a new shortcut, so it reaches the
+     * settings window instead of firing. Only X11 can: a portal binding belongs
+     * to the desktop (the controller ignores its toggles meanwhile).
+     */
+    fun suspend() {
+        if (isX11Session) x11.stop()
+    }
+
+    /** Grab [combo] again once capture ends — the new one, or the old on Escape. */
+    fun resume(combo: String, onStatus: (String) -> Unit) {
+        if (isX11Session) x11.register(combo) { println("[hotkey] $it"); onStatus(it) }
+    }
+
     fun close() {
         x11.stop()
         try { conn?.disconnect() } catch (_: Exception) {}
