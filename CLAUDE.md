@@ -95,15 +95,26 @@ straight copy. When the phone's prompt or post-processing changes, copy it here.
   the squiggle mark, grey accent pills, white cards with hairline borders,
   inline disclosure over modals, minimal text. Handy is the interaction
   reference.
-- **Non-KDE desktops (Cinnamon etc.) have no GlobalShortcuts portal**, so the
-  in-app hotkey can't register there. Bind a desktop shortcut to
-  `flatpak run io.github.ryskeel.Mutterboard --toggle` instead (it signals the
-  running instance over the single-instance socket).
+- **Shortcut backends** (`GlobalHotkey.kt`): X11 sessions (Cinnamon, MATE,
+  Xfce, GNOME on Xorg) use `X11Hotkey` — XGrabKey via JNA, no dialog, rebinds
+  instantly. Wayland uses the GlobalShortcuts portal (KDE; GNOME 48+); KDE
+  rebinds through kglobalaccel, other Wayland desktops re-ask the portal.
+  Wayland with no portal shows a copyable `--toggle` command in Settings.
+  Muffin's own keybindings don't make XGrabKey fail (XI2 vs core grabs), so a
+  desktop shortcut on the same key double-fires; `toggle()` debounces 500ms.
+- **Paste:** Robot (XTest) on X11 and KDE Wayland; non-KDE Wayland (GNOME)
+  goes through the RemoteDesktop portal (`PortalPaste`, asks once, restore
+  token in settings) and falls back to Robot.
+- **Audio:** PipeWire tools when `$XDG_RUNTIME_DIR/pipewire-0` exists, else
+  parecord/paplay (`AudioBackend` in `AudioRecorder.kt`).
+- **Dev runs write autostart too**, as `mutterboard-dev.desktop`, so a test
+  build can't clobber the Flatpak's `mutterboard.desktop`.
 - **Building:** `./gradlew` and `build-flatpak.sh` need `JAVA_HOME` set on a
   machine with no system Java — point it at `~/.jdks/jdk-21*`. On the Mint
   machine `gradle.properties`' `org.gradle.java.home` (a Bazzite brew path)
   doesn't exist; pass `-Dorg.gradle.java.home=$JAVA_HOME` too.
-- **Audio capture must stay on `pw-record`.** `javax.sound` opens a line in
+- **Audio capture must stay on an external recorder** (`pw-record`, or
+  `parecord` on PulseAudio hosts). `javax.sound` opens a line in
   this Compose/AWT process but returns digital silence; a bare JVM program
   records fine. Don't "simplify" it back.
 - **Never restart the user's system audio to debug**, and don't pin the app to

@@ -73,6 +73,11 @@ class Settings {
         get() = props.getProperty("cleanupEnabled", "true").toBoolean()
         set(value) { props.setProperty("cleanupEnabled", value.toString()); save() }
 
+    /** RemoteDesktop portal restore token, so the paste permission is asked once. */
+    var remoteDesktopToken: String
+        get() = props.getProperty("remoteDesktopToken", "")
+        set(value) { props.setProperty("remoteDesktopToken", value); save() }
+
     /** Start Mutterboard (hidden, tray only) at login. */
     var launchAtStartup: Boolean
         get() = props.getProperty("launchAtStartup", "true").toBoolean()

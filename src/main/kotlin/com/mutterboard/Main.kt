@@ -205,6 +205,11 @@ class DictationController {
 
     fun reportHotkeyStatus(v: String) { hotkeyStatus = v }
 
+    /** True when the desktop won't let the app register a shortcut at all. */
+    var hotkeyManual by mutableStateOf(false)
+        private set
+    fun reportHotkeyManual() { hotkeyManual = true }
+
     fun currentLevel(): Float = recorder.level
 
     fun updateCustomWords(words: List<String>) {
@@ -340,7 +345,18 @@ class DictationController {
         ).start()
     }
 
+    private var lastToggleAt = 0L
+
     fun toggle() {
+        // One key press can arrive twice: the app's own grab plus a desktop
+        // shortcut running --toggle (the old advice on Cinnamon), both bound to
+        // the same key. Start-then-stop in a few ms would lose the take.
+        val now = System.currentTimeMillis()
+        if (now - lastToggleAt < TOGGLE_DEBOUNCE_MS) {
+            println("[dictation] duplicate toggle ignored")
+            return
+        }
+        lastToggleAt = now
         when (status) {
             Status.RECORDING -> stopAndProcess()
             Status.TRANSCRIBING -> {} // busy; ignore
@@ -675,10 +691,23 @@ class DictationController {
      * injects through XWayland. Runs off the caller's thread with a small delay
      * so clipboard ownership has settled first.
      */
+    private val portalPaste: PortalPaste? =
+        if (PortalPaste.wanted) {
+            PortalPaste(loadToken = { settings.remoteDesktopToken }, saveToken = { settings.remoteDesktopToken = it })
+        } else {
+            null
+        }
+
     private fun autoPaste() {
         Thread {
             try {
                 Thread.sleep(150)
+                // GNOME and other non-KDE Wayland desktops: Robot's XTest only
+                // reaches X11 windows, so go through the RemoteDesktop portal.
+                if (portalPaste?.paste() == true) {
+                    println("[paste] sent Ctrl+V via portal")
+                    return@Thread
+                }
                 val r = java.awt.Robot()
                 r.keyPress(java.awt.event.KeyEvent.VK_CONTROL)
                 r.keyPress(java.awt.event.KeyEvent.VK_V)
@@ -699,6 +728,8 @@ class DictationController {
          * a pipeline that has genuinely stopped.
          */
         private const val WATCHDOG_MS = 10 * 60 * 1000L
+
+        private const val TOGGLE_DEBOUNCE_MS = 500L
 
         /**
          * Parses the stored vocabulary into a clean, de-duplicated word list.
@@ -751,9 +782,10 @@ private fun runApp(
     // path after the app is moved or reinstalled).
     LaunchedEffect(Unit) { Autostart.sync(controller.launchAtStartup) }
     val hotkey = remember {
-        GlobalHotkey(onActivated = {
-            javax.swing.SwingUtilities.invokeLater { controller.toggle() }
-        })
+        GlobalHotkey(
+            onActivated = { javax.swing.SwingUtilities.invokeLater { controller.toggle() } },
+            onUnavailable = { controller.reportHotkeyManual() },
+        )
     }
     // Register the global shortcut once at startup. KDE shows an approval dialog
     // the first time; editing the combo in-app takes effect on the next launch.
@@ -1652,7 +1684,10 @@ private fun ShortcutCard(controller: DictationController, onCapture: (String) ->
             }
             // The button already shows the combo; only surface the status when
             // something needs attention (approval prompt, bind errors).
-            if (!controller.hotkeyStatus.startsWith("Shortcut active")) {
+            if (controller.hotkeyManual) {
+                Spacer(Modifier.height(10.dp))
+                ManualShortcutHelp()
+            } else if (!controller.hotkeyStatus.startsWith("Shortcut active")) {
                 Spacer(Modifier.height(10.dp))
                 Text(
                     controller.hotkeyStatus,
@@ -1661,6 +1696,43 @@ private fun ShortcutCard(controller: DictationController, onCapture: (String) ->
                 )
             }
         }
+    }
+}
+
+/**
+ * For desktops that won't let an app register a shortcut: one command to copy
+ * and where to paste it. Kept to two short lines and a button.
+ */
+@Composable
+private fun ManualShortcutHelp() {
+    val command = remember { Autostart.toggleCommand() }
+    var copied by remember { mutableStateOf(false) }
+    Text(
+        "Your desktop doesn't let apps set shortcuts. Add one in your system's " +
+            "keyboard settings (Custom Shortcuts) with this command:",
+        style = MaterialTheme.typography.labelMedium,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+    Spacer(Modifier.height(8.dp))
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .background(accentContainerColor)
+            .padding(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+    ) {
+        Text(
+            command,
+            fontSize = 12.sp,
+            fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
+            color = onAccentContainerColor,
+            modifier = Modifier.weight(1f),
+        )
+        TextButton(onClick = {
+            Toolkit.getDefaultToolkit().systemClipboard.setContents(StringSelection(command), null)
+            copied = true
+        }) { Text(if (copied) "Copied" else "Copy") }
     }
 }
 

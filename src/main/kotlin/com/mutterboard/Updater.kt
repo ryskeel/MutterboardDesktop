@@ -137,7 +137,7 @@ object Updater {
 
     private fun install(bundle: File) {
         val flatpak = listOf(
-            "flatpak", "install", "--user", "--noninteractive", "--reinstall",
+            "flatpak", "install", installScope(), "--noninteractive", "--reinstall",
             bundle.absolutePath,
         )
         val cmd = if (inSandbox()) listOf("flatpak-spawn", "--host") + flatpak else flatpak
@@ -150,6 +150,19 @@ object Updater {
         if (p.exitValue() != 0) {
             throw RuntimeException(output.trim().lines().lastOrNull() ?: "flatpak install failed")
         }
+    }
+
+    /**
+     * Update in place, wherever it was installed: a per-user install from the
+     * bundle is --user, but a store or a sudo install lives in the system
+     * installation, and updating that one as --user would leave two copies.
+     * (--system makes the host ask for the admin password.)
+     */
+    private fun installScope(): String {
+        val appPath = runCatching {
+            File("/.flatpak-info").readLines().firstOrNull { it.startsWith("app-path=") }
+        }.getOrNull()?.removePrefix("app-path=").orEmpty()
+        return if (appPath.startsWith("/var/lib/flatpak") || appPath.startsWith("/usr/")) "--system" else "--user"
     }
 
     /**

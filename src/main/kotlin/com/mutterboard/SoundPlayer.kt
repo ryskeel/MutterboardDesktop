@@ -22,11 +22,8 @@ class SoundPlayer(private val cacheDir: File) {
         if (volume <= 0f) return
         Thread {
             runCatching {
-                ProcessBuilder(
-                    "pw-play", "--volume", volume.coerceIn(0f, 1f).toString(),
-                    wav.absolutePath,
-                ).start()
-            }.onFailure { println("[sound] pw-play failed: ${it.message}") }
+                ProcessBuilder(AudioBackend.playCommand(wav, volume)).start()
+            }.onFailure { println("[sound] cue failed: ${it.message}") }
         }.apply { isDaemon = true }.start()
     }
 
